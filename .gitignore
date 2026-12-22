@@ -1,0 +1,5 @@
+.lean-relay/
+.agents/
+.lake/
+__pycache__/
+*.pyc

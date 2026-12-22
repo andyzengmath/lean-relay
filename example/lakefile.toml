@@ -1,0 +1,6 @@
+name = "relayDemo"
+version = "0.1.0"
+defaultTargets = ["RelayDemo"]
+
+[[lean_lib]]
+name = "RelayDemo"

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080d11">
+  <meta name="description" content="Step through a Lean 4 proof. Compare M365 Copilot and native agent routes, inspect the proof term and see what Lean checks locally.">
+  <meta property="og:title" content="Lean Relay · Interactive proof workflow">
+  <meta property="og:description" content="Trace a proof from a Lean goal to a specialist and back to the kernel.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://andyzengmath.github.io/lean-relay/">
+  <meta property="og:image" content="https://andyzengmath.github.io/lean-relay/media/social.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>Lean Relay · Interactive proof workflow</title>
+  <link rel="icon" href="media/mark.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="circuit.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#workflow">Skip to the workflow</a>
+  <header>
+    <nav class="wrap" aria-label="Main navigation">
+      <a class="brand" href="#workflow"><img src="media/mark.png" width="38" height="38" alt="">Lean Relay</a>
+      <a class="nav-link" href="#quickstart">Quickstart</a>
+      <a class="nav-link" href="#skills">Skills</a>
+      <a class="github" href="https://github.com/andyzengmath/lean-relay"><span class="star" aria-hidden="true"></span><span>Star on GitHub</span></a>
+    </nav>
+  </header>
+  <main class="wrap" id="workflow">
+    <section aria-labelledby="trace-title">
+      <div class="intro">
+        <div>
+          <h1 id="trace-title">From goal to <em>proof.</em></h1>
+          <p>Step through a Lean 4 proof of <code>0 + n = n</code> with a specialist agent.</p>
+        </div>
+        <fieldset class="routes">
+          <legend>Demo scenario</legend>
+          <div class="choices">
+            <label><input type="radio" name="scenario" value="m365" checked><span>M365</span></label>
+            <label><input type="radio" name="scenario" value="native"><span>Native</span></label>
+            <label><input type="radio" name="scenario" value="fallback"><span>Fallback</span></label>
+            <label><input type="radio" name="scenario" value="changed"><span>File changed</span></label>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="viewer">
+        <div class="diagram" role="group" aria-label="Choose a workflow step">
+          <canvas id="circuit" aria-hidden="true"></canvas>
+          <button type="button" data-node="goal">Lean goal</button>
+          <button type="button" data-node="skill">Specialist skill</button>
+          <button type="button" data-node="m365">M365 Copilot</button>
+          <button type="button" data-node="native">Native agent</button>
+          <button type="button" data-node="receipt">Receipt</button>
+          <button type="button" data-node="lean">Lean kernel</button>
+        </div>
+        <div class="transport">
+          <button class="primary" id="play" type="button"><span class="play-icon" aria-hidden="true"></span><span id="play-label">Play demo</span></button>
+          <button class="arrow" id="prev" type="button" aria-label="Previous step" title="Previous step" disabled></button>
+          <button class="arrow" id="next" type="button" aria-label="Next step" title="Next step"></button>
+          <input type="range" id="scrub" aria-label="Workflow step" min="1" max="5" value="1" step="1">
+          <span id="step-count">1 / 5</span>
+          <button type="button" id="reset" aria-label="Restart demo" title="Restart demo"><span class="reset-icon" aria-hidden="true"></span></button>
+        </div>
+
+        <div class="inspector">
+          <div class="explanation" aria-live="polite" aria-atomic="true">
+            <div class="kicker" id="phase">Goal</div>
+            <h2 id="headline">State the theorem</h2>
+            <p id="explain">For every natural number n, adding zero on the left returns n. The proof must work for every input.</p>
+          </div>
+          <div class="snippet">
+            <div class="file"><span id="file-name">RelayDemo.lean</span><button type="button" class="copy" data-copy="snippet" aria-label="Copy current example">Copy</button></div>
+            <pre><code id="snippet"></code></pre>
+          </div>
+        </div>
+      </div>
+      <noscript>Enable JavaScript to play the demo, or <a href="https://github.com/andyzengmath/lean-relay#how-it-works">read the workflow on GitHub</a>.</noscript>
+      <div class="caption">
+        <span>Interactive simulation · Runs entirely in your browser</span>
+        <a href="https://github.com/andyzengmath/lean-relay/blob/main/example/RelayDemo.lean">View the Lean source <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+
+    <section class="details" id="quickstart" aria-labelledby="try-title">
+      <div>
+        <h2 id="try-title">Run the example</h2>
+        <p>Use Python 3.10+ and Lean via elan to build the example, inspect its axioms and replay the proof in the local kernel.</p>
+        <a class="text-link" href="https://github.com/andyzengmath/lean-relay#quickstart">Setup guide <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="snippet">
+        <div class="file"><span>Terminal</span><button class="copy" type="button" data-copy="setup" aria-label="Copy setup commands">Copy</button></div>
+        <pre><code id="setup">git clone https://github.com/andyzengmath/lean-relay.git
+cd lean-relay
+python scripts/relay.py check RelayDemo --package example --audit --replay</code></pre>
+      </div>
+    </section>
+    <section class="details" id="skills" aria-labelledby="skill-title">
+      <div>
+        <h2 id="skill-title">Explore 14 skills</h2>
+        <p>Pick a phase to find its skill and the command that checks whether it’s installed.</p>
+        <a class="text-link" href="https://github.com/andyzengmath/lean-relay#connect-a-specialist">Connect a specialist <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="browser">
+        <label for="specialist">Formalization phase</label>
+        <select id="specialist">
+          <option value="start" data-skill="lean-workflow">Start a Lean project</option>
+          <option value="statement" data-skill="lean-statement-audit">Audit the statement</option>
+          <option value="design" data-skill="lean-project-architecture">Design the library</option>
+          <option value="dependencies" data-skill="build-proof-dependency-graph">Map dependencies</option>
+          <option value="coordinate" data-skill="lean-orchestrator">Coordinate assignments</option>
+          <option value="formalize" data-skill="aris:lean-formalize">Formalize a result</option>
+          <option value="search" data-skill="lean-search-discovery">Find lemmas</option>
+          <option value="prove" data-skill="lean-proof-patterns" selected>Prove a goal</option>
+          <option value="debug" data-skill="lean4">Debug a proof</option>
+          <option value="analysis" data-skill="lean-learnings">Review analysis techniques</option>
+          <option value="style" data-skill="lean-naming-style">Check naming and style</option>
+          <option value="profile" data-skill="lean-elaboration">Profile elaboration</option>
+          <option value="benchmark" data-skill="lean-elaboration-test">Benchmark a build</option>
+          <option value="release" data-skill="lean-public-release">Review a release</option>
+        </select>
+        <div class="snippet">
+          <div class="file"><span id="skill-name" aria-live="polite">lean-proof-patterns</span><button class="copy" type="button" data-copy="lookup" aria-label="Copy skill command">Copy</button></div>
+          <pre><code id="lookup">python scripts/relay.py plan prove</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><span>Lean Relay</span><a href="#workflow">Back to the demo <span aria-hidden="true">↑</span></a></footer>
+  <div class="sr-only" role="status" id="notice"></div>
+</body>
+</html>
