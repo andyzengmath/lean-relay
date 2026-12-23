@@ -5,7 +5,8 @@ description: Route a bounded Lean 4 formalization, debugging or proof review tas
 
 # Lean Relay
 
-Run `python /path/to/lean-relay/scripts/relay.py` from the user's project.
+Run `lean-relay` from the user's project when installed on PATH. Otherwise
+use `python /path/to/lean-relay/scripts/relay.py`.
 Keep the same working directory throughout an assignment. The commands below
 use this entry point. [Setup and examples](README.md#quickstart).
 
@@ -24,8 +25,9 @@ per obligation. Explain the obligations in the prompt and use a fresh agent.
 
 ## Follow the selected route
 
-- For M365 use `collect ACTION --wait`. After interruption check `status ACTION`
-  and reconcile the original request with Deep Think before another launch.
+- For M365 use `collect ACTION --wait`. After interruption check `status ACTION`.
+  For a `prepared` request, `launch ACTION` submits the original packet with
+  the user's M365 authorization. Reconcile uncertain outcomes through Deep Think.
 - On `native_dispatch_required`, pass the returned `message` to one fresh
   worker through the current host's agent API. In Codex use `spawn_agent`
   with `fork_context=false`. Use the host's default model. Immediately

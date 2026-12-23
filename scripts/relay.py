@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import lean_checks
@@ -40,12 +41,25 @@ def find_runner():
     return None
 
 
-# Planning and local Lean checks work in a fresh clone.
 RUNNER = find_runner()
-if RUNNER:
-    sys.path.insert(0, str(RUNNER))
-    import m365_research as m365
-    import native_research as records
+
+
+def load_runner():
+    """Only delegation needs the external Deep Think modules."""
+    global m365, records
+    if not RUNNER:
+        raise ValueError(
+            "Install Deep Think with scripts for specialist packets and receipts. "
+            "See https://github.com/andyzengmath/lean-relay#connect-a-specialist"
+        )
+    if str(RUNNER) not in sys.path:
+        sys.path.insert(0, str(RUNNER))
+    try:
+        import m365_research as m365
+        import native_research as records
+    except ImportError as error:
+        raise ValueError(f"Cannot load the Deep Think installation at {RUNNER}: {error}") from error
+
 
 # One entry per task keeps the full toolkit out of the coordinator's context.
 SKILLS = {
@@ -117,6 +131,7 @@ def _windows_write_once(path, data):
 @contextmanager
 def record_io():
     """Keep older Deep Think recorders usable inside managed Windows sessions."""
+    load_runner()
     if os.name != "nt":
         yield
         return
@@ -164,17 +179,22 @@ def m365_command(command, *flags):
             os.environ.pop("M365_AUTH_MODE", None)
 
 
+def pending_requests():
+    for folder in ROOT.glob("*/m365/requests/*"):
+        if (folder / "completion.json").exists() or (folder / "failure.json").exists():
+            continue
+        if (folder / "request.json").exists() or (folder / "intent.json").exists():
+            yield folder
+
+
 def choose_backend(backend, role):
     if backend == "native":
         return None, "native requested"
     # Only metadata discovery or model selection can trigger fallback.
     # Keep busy dispatchers and unresolved launches out of that decision.
     with records._lock(ROOT / ".m365-dispatch"):
-        for folder in ROOT.glob("*/m365/requests/*"):
-            if (folder / "intent.json").exists() and not any(
-                (folder / name).exists() for name in ("completion.json", "failure.json")
-            ):
-                raise ValueError("An M365 invocation is outstanding. Reconcile it before dispatch.")
+        if any(pending_requests()):
+            raise ValueError("An M365 request is outstanding. Check its status before dispatch.")
         try:
             catalog = m365_command("diagnose", "--timeout-seconds", "45")
             m365.select_model(catalog, profile=PROFILE, role=role)
@@ -221,7 +241,6 @@ def native_packet(folder, action, role, prompt, sources, candidate, scopes):
         "## Delivery report\n```json\n" + records._json(delivery) + "```"
     )
     content = "\n\n".join(parts).encode("utf-8")
-    folder.mkdir()
     records._write_once(folder / "packet.md", content)
     return {
         "action_id": action, "request_id": request_id, "role": role, "sources": inputs,
@@ -235,6 +254,8 @@ def assignment(args):
     if not entry:
         raise ValueError(f"Missing {skill}/SKILL.md. Supply --skills-dir.")
     role = args.role or ("audit" if args.candidate or args.phase == "statement" else "construction")
+    if role not in m365.ROLES:
+        raise ValueError(f"Unknown role. Choose one of {', '.join(m365.ROLES)}.")
     review = role in m365.REVIEW_ROLES
     if review != bool(args.candidate) or review != bool(args.scope):
         raise ValueError("Reviews require a candidate and named scopes together.")
@@ -261,45 +282,63 @@ def assignment(args):
     return role, prompt, sources, candidate
 
 
+def handoff(folder, request):
+    packet = folder / "packet.md"
+    return {
+        "packet": str(packet), "packet_sha256": request["packet_sha256"],
+        "message": (
+            f"Act as the sole read-only Lean specialist for {request['action_id']}. Read the entire "
+            f"local packet {packet} (SHA-256 {request['packet_sha256']}) and follow its "
+            "bounded assignment. Return the full Markdown response and final delivery report "
+            "to the coordinator. Do not edit files, delegate, or call services."
+        ),
+    }
+
+
+def prepared_route(action):
+    # Deep Think may have frozen the packet immediately before an interrupted route write.
+    for folder in pending_requests():
+        if folder.parent != ROOT / PROJECT / "m365" / "requests" or (folder / "intent.json").exists():
+            continue
+        request = records._read_record(folder / "request.json")
+        if request["action_id"] == action and request["request_id"] == folder.name:
+            return {"backend": "m365", "request_id": folder.name}
+    return None
+
+
 @record_io()
 def run(args):
     role, prompt, sources, candidate = assignment(args)
     folder = job_folder(args.action)
     with records._lock(folder.parent):
-        if folder.exists():
+        if folder.exists() or prepared_route(args.action):
             raise ValueError(f"Existing action. Resume with status {args.action}.")
         catalog, reason = choose_backend(args.backend, role)
         if catalog is None:
-            request = native_packet(folder, args.action, role, prompt, sources, candidate, args.scope)
-            route = {"backend": "native", "reason": reason, "request": request}
-        else:
-            graph = ROOT / PROJECT / "research-graph.json"
-            revision = records._read_json(graph)["revision"] if graph.exists() else None
-            prepared = m365.prepare(
-                root=ROOT, project=PROJECT, action_id=args.action, input_revision=revision,
-                catalog=catalog, profile=PROFILE, role=role, prompt=prompt, sources=sources,
-                candidate_file=candidate, scopes=args.scope, context_mode="independent",
-                context_note="Fresh Lean specialist with only the supplied sources.",
-            )
-            folder.mkdir()
-            route = {"backend": "m365", "request_id": prepared["request_id"]}
+            # Make the packet and route visible together, including on write failure.
+            with tempfile.TemporaryDirectory(dir=folder.parent) as staging:
+                pending = Path(staging) / "job"
+                pending.mkdir()
+                request = native_packet(pending, args.action, role, prompt, sources, candidate, args.scope)
+                route = {"backend": "native", "reason": reason, "request": request}
+                records._write_record(pending / "route.json", route)
+                pending.rename(folder)
+            return {
+                "status": "native_dispatch_required", "backend": "native", "reason": reason,
+                "request_id": request["request_id"], **handoff(folder, request),
+            }
+        graph = ROOT / PROJECT / "research-graph.json"
+        revision = records._read_json(graph)["revision"] if graph.exists() else None
+        prepared = m365.prepare(
+            root=ROOT, project=PROJECT, action_id=args.action, input_revision=revision,
+            catalog=catalog, profile=PROFILE, role=role, prompt=prompt, sources=sources,
+            candidate_file=candidate, scopes=args.scope, context_mode="independent",
+            context_note="Fresh Lean specialist with only the supplied sources.",
+        )
+        folder.mkdir()
+        route = {"backend": "m365", "request_id": prepared["request_id"]}
         records._write_record(folder / "route.json", route)
-    if catalog is None:
-        packet = folder / "packet.md"
-        return {
-            "status": "native_dispatch_required", "backend": "native", "reason": reason,
-            "request_id": request["request_id"], "packet": str(packet),
-            "packet_sha256": request["packet_sha256"],
-            "message": (
-                f"Act as the sole read-only Lean specialist for {args.action}. Read the entire "
-                f"local packet {packet} (SHA-256 {request['packet_sha256']}) and follow its "
-                "bounded assignment. Return the full Markdown response and final delivery report "
-                "to the coordinator. Do not edit files, delegate, or call services."
-            ),
-        }
-    # The route is durable before inference. Never redirect a failed or ambiguous launch.
-    m365_command("launch", "--request", prepared["request_id"], "--authorize-m365")
-    return m365_status(prepared["request_id"])
+    return launch_prepared(args.action, prepared["request_id"])
 
 
 def summary(backend, status, folder, request, receipt):
@@ -322,9 +361,11 @@ def summary(backend, status, folder, request, receipt):
     return data
 
 
-def m365_status(request_id):
+def m365_status(request_id, action=None):
     folder = m365._folder(ROOT, PROJECT, request_id)
     row = m365._load(folder, PROJECT)
+    if action is not None and row["request"]["action_id"] != action:
+        raise ValueError("M365 request belongs to a different action.")
     data = summary("m365", row["status"], folder, row["request"], row["completion"])
     selection = row["request"]["selection"]
     data["selection"] = selection["model"]
@@ -336,8 +377,21 @@ def m365_status(request_id):
     return data
 
 
+def launch_prepared(action, request_id):
+    state = m365_status(request_id, action)
+    if state["status"] != "prepared" or state["stale_sources"]:
+        raise ValueError("Only an unsubmitted request with current sources can be launched.")
+    # Deep Think takes the dispatch lock and checks its durable intent before sending.
+    m365_command("launch", "--request", request_id, "--authorize-m365")
+    return m365_status(request_id, action)
+
+
 def native_status(folder, route, args):
     request = route["request"]
+    if request["action_id"] != args.action:
+        raise ValueError("Native packet belongs to a different action.")
+    if args.command == "launch":
+        raise ValueError("Use the host agent API for a native action.")
     records._checked_bytes(folder / "packet.md", request["packet_sha256"])
     binding = folder / "agent.json"
     terminal = folder / "completion.json"
@@ -350,15 +404,15 @@ def native_status(folder, route, args):
                     raise ValueError("Use a fresh native agent for each specialist assignment.")
             records._write_record(binding, {"request_id": request["request_id"], "agent_id": agent_id})
     status = "handoff_unconfirmed"
-    if binding.is_file():
-        attached = records._read_record(binding)
+    attached = records._read_record(binding) if binding.is_file() else None
+    if attached:
         if attached["request_id"] != request["request_id"]:
             raise ValueError("Agent attached to a different packet.")
         status = "attached"
     if args.command == "collect":
         if args.wait:
             raise ValueError("Wait for this agent in the native host using its attached ID.")
-        if not binding.is_file() or args.agent_id != attached["agent_id"] or not args.answer_file:
+        if not attached or args.agent_id != attached["agent_id"] or not args.answer_file:
             raise ValueError("Native collection requires the bound agent ID and --answer-file.")
         answer = args.answer_file.read_bytes()
         report, state = m365._delivery(answer.decode("utf-8"), request)
@@ -372,29 +426,51 @@ def native_status(folder, route, args):
     receipt = None
     if terminal.is_file():
         receipt = records._read_record(terminal)
-        if not binding.is_file() or any(receipt[k] != v for k, v in attached.items()):
+        if not attached or any(receipt[k] != v for k, v in attached.items()):
             raise ValueError("Agent identity mismatch.")
         records._checked_bytes(folder / "answer.md", receipt["answer_sha256"])
         status = "delivered"
     data = summary("native", status, folder, request, receipt)
     data["reason"] = route["reason"]
-    if binding.is_file():
+    if attached:
         data["agent_id"] = attached["agent_id"]
+    elif not data["stale_sources"]:
+        data.update(handoff(folder, request))
     return data
 
 
 @record_io()
 def resume(args):
     folder = job_folder(args.action)
-    route = records._read_record(folder / "route.json")
+    path = folder / "route.json"
+    if not path.exists():
+        route = prepared_route(args.action)
+        if not route:
+            raise ValueError(f"No saved action {args.action}. Check the working directory.")
+        with records._lock(folder.parent):
+            folder.mkdir(exist_ok=True)
+            records._write_record(path, route)
+    route = records._read_record(path)
     if route["backend"] == "native":
         return native_status(folder, route, args)
+    if route["backend"] != "m365":
+        raise ValueError("Unknown backend in the saved route.")
     if args.command == "attach" or getattr(args, "agent_id", None) or getattr(args, "answer_file", None):
         raise ValueError("This action is bound to M365. Use collect with its original action ID.")
-    if args.command == "collect":
-        options = ["--wait"] if args.wait else []
-        m365_command("collect", "--request", route["request_id"], *options)
-    return m365_status(route["request_id"])
+    request_id = route["request_id"]
+    if args.command == "launch":
+        return launch_prepared(args.action, request_id)
+    state = m365_status(request_id, args.action)
+    if args.command == "status" or "failure" in state or "answer" in state:
+        return state
+    if state["status"] != "launched":
+        raise ValueError(f"Request is {state['status']}. Check status {args.action} before collection.")
+    options = ["--wait"] if args.wait else []
+    result = m365_command("collect", "--request", request_id, *options)
+    state = m365_status(request_id, args.action)
+    if result.get("status") in {"unknown", "queued", "in_progress"}:
+        state["status"] = result["status"]
+    return state
 
 
 def parser():
@@ -408,7 +484,7 @@ def parser():
     sub.add_argument("--skills-dir", type=Path)
     sub.add_argument("--action", required=True, help="Unique, stable action ID")
     sub.add_argument("--backend", choices=("auto", "m365", "native"), default="auto")
-    sub.add_argument("--role", choices=m365.ROLES if RUNNER else None)
+    sub.add_argument("--role", help="Override the default Deep Think role")
     task = sub.add_mutually_exclusive_group(required=True)
     task.add_argument("--prompt-file", type=Path)
     task.add_argument("--prompt")
@@ -416,13 +492,14 @@ def parser():
     sub.add_argument("--candidate", type=Path)
     sub.add_argument("--scope", action="append", default=[])
     for name, description in (
+        ("launch", "Submit a prepared M365 request that has no invocation intent"),
         ("attach", "Record the ID returned by the host-native agent API"),
         ("status", "Inspect a saved assignment locally"),
         ("collect", "Collect the bound M365 message or import a native response"),
     ):
         sub = commands.add_parser(name, help=description)
         sub.add_argument("action")
-        if name != "status":
+        if name in ("attach", "collect"):
             sub.add_argument("--agent-id", required=name == "attach")
         if name == "collect":
             sub.add_argument("--answer-file", type=Path)
@@ -436,11 +513,6 @@ def parser():
 def main():
     args = parser().parse_args()
     try:
-        if args.command not in {"plan", "check", "compare", "digest"} and not RUNNER:
-            raise ValueError(
-                "Install Deep Think with scripts for specialist packets and receipts. "
-                "See https://github.com/andyzengmath/lean-relay#connect-a-specialist"
-            )
         if args.command in {"run", "check"}:
             ROOT.mkdir(exist_ok=True)
             try:
@@ -452,9 +524,10 @@ def main():
             data = plan(args)
         elif args.command == "run":
             data = run(args)
-        elif args.command in ("attach", "collect", "status"):
+        elif args.command in ("launch", "attach", "collect", "status"):
             data = resume(args)
         elif args.command == "review":
+            load_runner()
             data = m365_status(args.request_id)
         else:
             data = lean_checks.execute(args, HERE, ROOT / PROJECT / "working")
@@ -464,7 +537,7 @@ def main():
     print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     if args.command == "compare" and any(data[key] for key in ("only_here", "only_there", "changed")):
         return 1
-    if "failure" in data or data.get("status") == "launch_unknown" or data.get("stale_sources"):
+    if "failure" in data or data.get("status") in {"launch_unknown", "unknown"} or data.get("stale_sources"):
         return 1
     if "review" in data and (
         data["review"] != "no_defects" or set(data["grades"].values()) != {"no_defects"}

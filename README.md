@@ -55,7 +55,19 @@ Look for `"build":"passed"`, `"axioms":[]` and `"replay":"passed"`. These are th
 | `m365` | Requires an authorized M365 route through Deep Think’s `ensemble-ultra` profile. | [Trace M365](https://andyzengmath.github.io/lean-relay/?scenario=m365) |
 | `native` | Skips M365 discovery and gives the current host a packet for a fresh agent. | [Trace native](https://andyzengmath.github.io/lean-relay/?scenario=native) |
 
-A busy dispatcher pauses the next M365 call. If a launch is uncertain, reconcile that request before trying again. Changed inputs and incomplete reviews return a nonzero exit status. [Simulate a stale source](https://andyzengmath.github.io/lean-relay/?scenario=changed)
+A busy dispatcher pauses the next M365 call. Changed inputs and incomplete reviews return a nonzero exit status. [Simulate a stale source](https://andyzengmath.github.io/lean-relay/?scenario=changed)
+
+<details>
+<summary><strong>Resume an interrupted assignment</strong></summary>
+
+From the original working directory, run `python scripts/relay.py status ACTION`.
+
+- `handoff_unconfirmed` returns the original native packet and message while its inputs are current. Check host history for an existing worker before dispatching.
+- `prepared` means the M365 request is frozen and awaiting submission. Use `python scripts/relay.py launch ACTION` to authorize that exact request. Relay checks its source hashes again.
+- `launched` means you can use `python scripts/relay.py collect ACTION --wait`.
+- For an unknown launch or result, reconcile the original request through Deep Think. Relay blocks relaunch once a submission has been recorded.
+
+</details>
 
 ## Connect a specialist
 
@@ -139,7 +151,7 @@ Run `python /path/to/lean-relay/scripts/relay.py` from a Lake project with one o
 | `digest FIRST.log SECOND.log` | Compare axiom reports after encoding and newline normalization |
 | `status ACTION` | Inspect an assignment and check for source drift |
 
-Local packets, responses and build logs live in `.lean-relay/`. Keep them private. The audit permits `propext`, `Classical.choice` and `Quot.sound`. Add `--lean-bin PATH` to select a toolchain explicitly.
+Local packets, responses and build logs live in `.lean-relay/`. Keep them private. Builds, audit files and `--example FILE` checks treat Lean warnings as errors. The audit permits `propext`, `Classical.choice` and `Quot.sound`. Add `--lean-bin PATH` to select a toolchain explicitly.
 
 Run `python -m unittest discover -s scripts` to exercise the offline checks. The delivery tests use Deep Think and simulated M365 responses. Open `docs/index.html` to preview the walkthrough locally.
 

@@ -69,6 +69,7 @@ let hover = '';
 let playing = false;
 let animationId;
 let startTime = 0;
+let elapsed = 0;
 const stepDuration = 3100;
 
 function route() {
@@ -81,7 +82,8 @@ function sequence() {
   return chain;
 }
 
-function draw(progress = null) {
+function draw() {
+  const progress = reducedMotion.matches || elapsed === 0 ? null : elapsed / stepDuration;
   ctx.setTransform(canvas.width / frame.width, 0, 0, canvas.height / frame.height, 0, 0);
   Circuit.draw(ctx, frame, {
     stage: step, route: route(), hover, progress,
@@ -161,29 +163,32 @@ function update() {
   byId('next').disabled = last;
   byId('step-count').textContent = (step + 1) + ' / ' + chain.length;
   play.classList.toggle('playing', playing);
-  byId('play-label').textContent = playing ? 'Pause' : last ? 'Replay' : step ? 'Continue' : 'Play demo';
+  const idleLabel = step || elapsed ? 'Continue' : 'Play demo';
+  byId('play-label').textContent = playing ? 'Pause' : last ? 'Replay' : idleLabel;
   draw();
 }
 
 // Advance only after a visitor presses Play. Reduced motion keeps discrete steps.
 function tick(now) {
   if (!playing) return;
-  const fraction = (now - startTime) / stepDuration;
-  if (fraction >= 1) {
+  elapsed = Math.max(0, now - startTime);
+  if (elapsed >= stepDuration) {
     step += 1;
     startTime = now;
+    elapsed = 0;
     if (step === sequence().length - 1) playing = false;
     update();
   } else if (!reducedMotion.matches) {
-    draw(fraction);
+    draw();
   }
   if (playing) animationId = requestAnimationFrame(tick);
 }
 
-function pauseAt(index) {
+function pauseAt(index, offset = 0) {
   cancelAnimationFrame(animationId);
   playing = false;
   step = index;
+  elapsed = offset;
   update();
 }
 
@@ -194,10 +199,10 @@ function selectScenario(value, targetStep) {
 }
 
 play.addEventListener('click', () => {
-  if (playing) return pauseAt(step);
+  if (playing) return pauseAt(step, elapsed);
   if (step === sequence().length - 1) step = 0;
   playing = true;
-  startTime = performance.now();
+  startTime = performance.now() - elapsed;
   update();
   animationId = requestAnimationFrame(tick);
 });
@@ -206,7 +211,7 @@ byId('next').addEventListener('click', () => pauseAt(step + 1));
 byId('reset').addEventListener('click', () => pauseAt(0));
 scrub.addEventListener('input', () => pauseAt(Number(scrub.value) - 1));
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && playing) pauseAt(step);
+  if (document.hidden && playing) pauseAt(step, elapsed);
 });
 
 for (const selector of selectors) {

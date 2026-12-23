@@ -4,6 +4,7 @@ import json
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,10 @@ WORKSPACE = Path(__file__).resolve().parent
 
 @unittest.skipUnless(workflow.RUNNER, "Install Deep Think to test specialist receipts")
 class SpecialistRouting(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflow.load_runner()
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=WORKSPACE)
         self.addCleanup(scratch.cleanup)
@@ -90,10 +95,28 @@ class SpecialistRouting(unittest.TestCase):
         self.assertEqual(self.api.call_count, 1)
 
     def test_native_skips_m365_and_same_action_cannot_launch_again(self):
-        workflow.run(self.assignment("--backend", "native"))
+        first = workflow.run(self.assignment("--backend", "native"))
+        recovered = workflow.resume(self.cli.parse_args(["status", "triangle"]))
+        self.assertEqual(recovered["status"], "handoff_unconfirmed")
+        self.assertEqual(recovered["message"], first["message"])
         with self.assertRaisesRegex(ValueError, "Existing action"):
             workflow.run(self.assignment())
         self.api.assert_not_called()
+
+    def test_interrupted_native_write_leaves_no_partial_action(self):
+        with patch.object(workflow.records, "_write_record", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                workflow.run(self.assignment("--backend", "native"))
+        self.assertFalse(workflow.job_folder("triangle").exists())
+        self.assertEqual(workflow.run(self.assignment("--backend", "native"))["backend"], "native")
+
+    def test_renamed_native_packet_cannot_bind_an_agent(self):
+        workflow.run(self.assignment("--backend", "native"))
+        target = workflow.job_folder("other")
+        workflow.job_folder("triangle").rename(target)
+        with self.assertRaisesRegex(ValueError, "different action"):
+            workflow.resume(self.cli.parse_args(["attach", "other", "--agent-id", "one"]))
+        self.assertFalse((target / "agent.json").exists())
 
     def test_retry_preserves_first_agent_binding(self):
         writer = workflow.records._write_once
@@ -137,6 +160,50 @@ class SpecialistRouting(unittest.TestCase):
             workflow.run(self.assignment("--backend", "native"))
         self.assertEqual(self.api.call_count, 2)
 
+    def test_recover_prepared_request_after_route_write_failed(self):
+        self.api.return_value = self.catalog
+        write = workflow.records._write_record
+
+        def interrupt(path, value):
+            if path.name == "route.json":
+                raise OSError("interrupted route write")
+            write(path, value)
+
+        with patch.object(workflow.records, "_write_record", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                workflow.run(self.assignment())
+        self.assertEqual(self.api.call_count, 1)
+        state = workflow.resume(self.cli.parse_args(["status", "triangle"]))
+        self.assertEqual(state["status"], "prepared")
+        self.api.side_effect = RuntimeError("no network")
+        with self.assertRaisesRegex(RuntimeError, "no network"):
+            workflow.resume(self.cli.parse_args(["launch", "triangle"]))
+        self.api.assert_called_with("launch", "--request", state["request_id"], "--authorize-m365")
+        self.source.write_text("-- changed")
+        with self.assertRaisesRegex(ValueError, "current sources"):
+            workflow.resume(self.cli.parse_args(["launch", "triangle"]))
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_unknown_launch_cannot_be_repeated_or_redirected(self):
+        self.api.side_effect = [self.catalog, RuntimeError("lost response")]
+        with self.assertRaisesRegex(RuntimeError, "lost response"):
+            workflow.run(self.assignment())
+        status = self.cli.parse_args(["status", "triangle"])
+        request_id = workflow.resume(status)["request_id"]
+        folder = workflow.m365._folder(workflow.ROOT, workflow.PROJECT, request_id)
+        request = workflow.records._read_record(folder / "request.json")
+        with workflow.record_io():
+            workflow.records._write_record(folder / "intent.json", {
+                "request_id": request_id, "packet_sha256": request["packet_sha256"],
+            })
+        self.assertEqual(workflow.resume(status)["status"], "launch_unknown")
+        with self.assertRaisesRegex(ValueError, "unsubmitted"):
+            workflow.resume(self.cli.parse_args(["launch", "triangle"]))
+        workflow.job_folder("triangle").rename(workflow.job_folder("other"))
+        with self.assertRaisesRegex(ValueError, "different action"):
+            workflow.resume(self.cli.parse_args(["collect", "other"]))
+        self.assertEqual(self.api.call_count, 2)
+
     def test_busy_dispatcher_does_not_trigger_a_second_worker(self):
         with workflow.records._lock(workflow.ROOT / ".m365-dispatch"):
             with self.assertRaisesRegex(RuntimeError, "lock"):
@@ -150,6 +217,7 @@ class SpecialistRouting(unittest.TestCase):
             {"status": "delivered", "review": "inconclusive"},
             {"status": "delivered", "review": "no_defects", "grades": {"A": "inconclusive"}},
             {"status": "assessed", "stale_sources": True},
+            {"status": "unknown"},
         ):
             with self.subTest(status=status), patch.object(workflow, "resume", return_value=status):
                 with patch.object(sys, "argv", ["relay.py", "status", "task"]):
@@ -166,6 +234,38 @@ class SpecialistRouting(unittest.TestCase):
 
 
 class LocalUse(unittest.TestCase):
+    def test_audit_and_examples_treat_lean_warnings_as_errors(self):
+        with tempfile.TemporaryDirectory(dir=WORKSPACE) as temp:
+            project = Path(temp)
+            (project / "Audit.lean").write_text("#print axioms identity\n")
+            example = project / "Example.lean"
+            example.write_text("example : True := by sorry\n")
+            args = workflow.parser().parse_args(["check", "--audit", "--example", str(example)])
+
+            def record(package, lake, env, command, log):
+                if log.name == "audit.log":
+                    log.write_text("'identity' does not depend on any axioms\n")
+
+            with patch.object(lean_checks, "lake_env", return_value=("lake", {})):
+                with patch.object(lean_checks, "run_step", side_effect=record) as invoke:
+                    lean_checks.check(args, project, project)
+            build, audit, client = invoke.call_args_list
+            self.assertIn("--wfail", build.args[3])
+            for call in (audit, client):
+                self.assertIn("-DwarningAsError=true", call.args[3])
+
+    def test_plan_works_with_incomplete_optional_runner(self):
+        with tempfile.TemporaryDirectory(dir=WORKSPACE) as temp:
+            runner = Path(temp) / ".agents" / "skills" / "deep-think" / "scripts"
+            runner.mkdir(parents=True)
+            for name in ("deep_think.py", "native_research.py", "m365_research.py"):
+                (runner / name).write_text("raise ImportError('optional package missing')")
+            result = subprocess.run(
+                [sys.executable, "-B", str(WORKSPACE / "relay.py"), "plan", "prove"],
+                cwd=temp, capture_output=True, check=True,
+            )
+        self.assertEqual(json.loads(result.stdout)["prove"]["skill"], "lean-proof-patterns")
+
     def test_plan_without_external_skills(self):
         with tempfile.TemporaryDirectory(dir=WORKSPACE) as temp:
             args = workflow.parser().parse_args(["plan", "prove", "--skills-dir", temp])
@@ -183,6 +283,17 @@ class LocalUse(unittest.TestCase):
 
 
 class AuditReports(unittest.TestCase):
+    def test_distinguish_primed_declarations_and_axiom_names(self):
+        with tempfile.TemporaryDirectory(dir=WORKSPACE) as temp:
+            log = Path(temp) / "lean.log"
+            log.write_text("'trial'' does not depend on any axioms\n")
+            self.assertEqual(lean_checks.digest([log])["axioms"], [])
+            for text in ("'b' depends on axioms: [propext']", "'b' does not depend on any ax",
+                         "'b' depends on axioms: [propext] extra"):
+                log.write_text("'a' does not depend on any axioms\n" + text + "\n")
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    lean_checks.digest([log])
+
     def test_line_endings_are_normalized_but_changed_reports_are_rejected(self):
         with tempfile.TemporaryDirectory(dir=WORKSPACE) as temp:
             first, second = Path(temp) / "a.log", Path(temp) / "b.log"

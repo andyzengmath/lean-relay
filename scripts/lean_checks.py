@@ -11,7 +11,12 @@ import subprocess
 import tempfile
 
 MODULE = re.compile(r"[\w][\w']*(?:\.[\w][\w']*)*")
-SUMMARY = re.compile(r"^Inspected (\d+) declarations from (\d+) modules\. Axioms used (.+)$", re.M)
+SUMMARY = re.compile(
+    r"^Inspected (\d+) declarations from (\d+) modules\. Axioms used \[([^\[\]]*)\][ \t]*$", re.M
+)
+REPORT = re.compile(
+    r"^'.+' (?:does not depend on any axioms|depends on axioms:\s*\[([^\[\]]*)\])[ \t]*$", re.M
+)
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
@@ -51,26 +56,27 @@ def digest(logs):
     if len(hashes) != 1:
         raise ValueError("Audit reports differ. Compare the saved logs.")
     summaries = SUMMARY.findall(text)
-    reports = re.findall(r"^'([^']+)' depends on axioms: \[([^\]]*)\]", text, re.M)
-    axiom_free = re.findall(r"^'[^']+' does not depend on any axioms\s*$", text, re.M)
-    if len(summaries) > 1 or not (reports or axiom_free) or re.search(r"\berror[( :]|sorryAx", text):
+    reports = REPORT.findall(text)
+    if len(summaries) > 1 or not reports or re.search(r"\berror[( :]|sorryAx|declaration uses .sorry.", text):
         raise ValueError("Missing, failed or incomplete axiom report.")
-    if len(reports) != text.count("depends on axioms:"):
+    starts = re.findall(r"^'.+' (?:depends|does not depend)\b", text, re.M)
+    summary_starts = re.findall(r"^Inspected \d+ declarations\b", text, re.M)
+    if len(reports) != len(starts) or len(summaries) != len(summary_starts):
         raise ValueError("Truncated axiom report.")
     coverage = {}
-    axioms = set()
+    dependencies = list(reports)
     if summaries:
         count, module_count, names = summaries[0]
         if not int(count) or not int(module_count):
             raise ValueError("Empty axiom report.")
         coverage = {"declarations": int(count), "modules": int(module_count)}
-        axioms.update(re.findall(r"[\w.]+", names))
-    for _, deps in reports:
-        axioms.update(re.findall(r"[\w.]+", deps))
+        dependencies.append(names)
+    # Lean identifiers may contain primes. Compare entire names, including punctuation.
+    axioms = {name.strip() for deps in dependencies if deps.strip() for name in deps.split(",")}
     if axioms - ALLOWED_AXIOMS:
         raise ValueError(f"Unexpected axioms: {sorted(axioms - ALLOWED_AXIOMS)}")
     return {
-        **coverage, "reports": len(reports) + len(axiom_free),
+        **coverage, "reports": len(reports),
         "axioms": sorted(axioms), "sha256": hashes.pop(),
     }
 
@@ -123,9 +129,11 @@ def check(args, package, working):
     targets = [args.module] if args.module else []
     run_step(package, lake, env, ["--wfail", "build", *targets], logs / "build.log")
     result["build"] = "passed"
+    # Separate Lean invocations need their own warning policy.
+    lean = ["env", "lean", "-DwarningAsError=true", "-j1"]
     if args.audit:
         log = logs / "audit.log"
-        run_step(package, lake, env, ["env", "lean", "-j1", "Audit.lean"], log)
+        run_step(package, lake, env, [*lean, "Audit.lean"], log)
         report = digest([log])
         source = (package / "Audit.lean").read_text(encoding="utf-8")
         expected = len(re.findall(r"^\s*#print\s+axioms\s+", source, re.M))
@@ -134,7 +142,7 @@ def check(args, package, working):
         result["audit"] = report
     for index, example in enumerate(args.example):
         path = example.resolve(strict=True)
-        run_step(package, lake, env, ["env", "lean", "-j1", str(path)], logs / f"example-{index}.log")
+        run_step(package, lake, env, [*lean, str(path)], logs / f"example-{index}.log")
         result.setdefault("examples", []).append(path.name)
     if args.replay:
         run_step(package, lake, env, ["env", "leanchecker", "--verbose", args.module], logs / "replay.log")
